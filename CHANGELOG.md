@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The configuration as it was before an upgrade is kept and shown on the configuration page.
 - Overlapping runs of the same job are now prevented with a per-job database lock: a cron tick that finds a job still running from a previous tick skips it (with a log message) instead of double-importing.
 - A job with a missing or unknown `file_transport_id` is now always reported in cron output and in the "Test connection" results instead of being skipped silently.
+- Jobs can now import patron photos instead of patron records by setting `type: photo`: each run lists a directory on the job's file transport and imports every zip archive (via a sidecar manifest or filename-based matching) or loose image file found, matched to a patron via a configurable `matchpoint` (`cardnumber`, `userid`, or a patron attribute). Safe to schedule frequently, like record jobs: unchanged files are skipped on repeat runs.
 ### Fixed
 - The automatic upgrade migration only rewrites the legacy blocks, keeping comments and layout. It is atomic: if any job cannot be migrated, no transport rows are left behind, the stored configuration is left untouched and the configuration page says why.
 - Long job names no longer make the upgrade fail, the transport name is shortened and numbered.
