@@ -9,11 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SFTP/local job configuration now references a Koha core File Transport (`file_transport_id`) instead of storing its own host/username/password. Existing configurations are migrated automatically on upgrade.
 - The plugin's "Test connection" button now tests via the referenced File Transport.
 ### Added
-- Jobs are now safe to schedule more than once a day: a job whose source file is unchanged since its last successful run is skipped instead of reprocessed, based on a content hash of the downloaded file.
+- Jobs are now safe to schedule more than once a day: a job whose source file is unchanged since its last successful run is skipped instead of reprocessed, based on a content hash of the downloaded file and the job's settings. Dry runs and runs with invalid rows are not remembered.
+- The configuration as it was before an upgrade is kept and shown on the configuration page.
 - Overlapping runs of the same job are now prevented with a per-job database lock: a cron tick that finds a job still running from a previous tick skips it (with a log message) instead of double-importing.
 - A job with a missing or unknown `file_transport_id` is now always reported in cron output and in the "Test connection" results instead of being skipped silently.
 ### Fixed
-- The automatic upgrade migration is now atomic: if any job's transport cannot be created, no transport rows are left behind and the stored configuration is left untouched.
+- The automatic upgrade migration only rewrites the legacy blocks, keeping comments and layout. It is atomic: if any job cannot be migrated, no transport rows are left behind, the stored configuration is left untouched and the configuration page says why.
+- Long job names no longer make the upgrade fail, the transport name is shortened and numbered.
+- Non-ASCII text in the configuration is no longer double encoded when read, and characters such as an en dash no longer make it unreadable.
+- The "Migrate SFTP settings" button no longer gives a job without a directory the directory of another job on the same connection.
 - A legacy `local` job whose `directory` contains Template Toolkit markup now migrates that directory to the job's `path` key (which is still rendered on every run) instead of storing it unrendered on the transport.
 - Temporary download directories are now cleaned up instead of accumulating downloaded patron files under the system temp directory.
 

@@ -104,10 +104,13 @@ sub configure {
 
         try {
             ## Grab the values we already have for our settings, if any exist
+            $template->param( configuration => $self->_configuration_text );
+        };
+
+        try {
             $template->param(
-                configuration => Koha::Encryption->new->decrypt_hex(
-                    $self->retrieve_data('configuration')
-                )
+                backups           => $self->_configuration_backups,
+                migration_problem => scalar $self->retrieve_data('migration_problem'),
             );
         };
 
@@ -174,7 +177,7 @@ sub save_configuration {
     my $new_yaml = _redacted_yaml($new_configuration);
     logaction("PatronsImporterAdvanced", "ChangeConfiguration", "", $new_yaml, "", $current_yaml);
 
-    my $encrypted = Koha::Encryption->new->encrypt_hex($configuration);
+    my $encrypted = Koha::Encryption->new->encrypt_hex( Encode::encode_utf8($configuration) );
 
     $self->store_data( { configuration => $encrypted } );
 
@@ -196,97 +199,298 @@ sub _redacted_yaml {
     return YAML::XS::Dump($redacted);
 }
 
-=head3 _migrate_job_transport
+=head3 _decode_text
 
-Given a single job hashref, if it has a legacy C<sftp>, C<local>, or
-C<file_transport> block and no C<file_transport_id> yet, point the job at
-the equivalent C<file_transport_id> and remove the legacy block. C<sftp>/
-C<local> blocks get a brand new C<Koha::File::Transport> row created for
-them; a C<file_transport> block already references an existing one (by id
-or by name), so it's simply resolved and pointed to directly. Idempotent: a
-job that already has C<file_transport_id>, or has none of the three legacy
-blocks, is returned unchanged.
+Decodes a stored string. Older versions could store latin-1, so anything that isn't valid UTF-8 is read as that.
 
 =cut
 
-sub _migrate_job_transport {
-    my ( $self, $job ) = @_;
+sub _decode_text {
+    my ($bytes) = @_;
 
-    return $job if $job->{file_transport_id};
+    return unless defined $bytes;
+    return try { Encode::decode( 'UTF-8', "$bytes", Encode::FB_CROAK ) } catch { Encode::decode( 'ISO-8859-1', "$bytes" ) };
+}
 
-    if ( my $ft = $job->{file_transport} ) {
-        my $transport;
-        if ( $ft->{id} ) {
-            $transport = Koha::File::Transports->find( $ft->{id} );
-            die "Patrons Importer - MIGRATION ERROR: No file transport found with id $ft->{id}"
-              unless $transport;
+=head3 _configuration_text
+
+    my $yaml = $plugin->_configuration_text( $stored_value );
+
+The configuration YAML as characters. Defaults to the current configuration.
+
+=cut
+
+sub _configuration_text {
+    my ( $self, $stored ) = @_;
+
+    $stored //= $self->retrieve_data('configuration');
+    return q{} unless $stored;
+
+    return _decode_text( Koha::Encryption->new->decrypt_hex($stored) );
+}
+
+=head3 _backup_configuration
+
+Keeps a copy of the stored (encrypted) configuration, unless there is already one of it.
+
+=cut
+
+sub _backup_configuration {
+    my ($self) = @_;
+
+    my $stored = $self->retrieve_data('configuration');
+    return unless $stored;
+
+    my $backups = $self->_stored_backups;
+    return if grep { $_->[1] eq $stored } @$backups;
+
+    my %taken = map { $_->[0] => 1 } @$backups;
+    my $base  = 'configuration_backup_' . strftime( '%Y-%m-%d %H:%M:%S', localtime );
+    my $key   = $base;
+    my $n     = 1;
+    $key = $base . ' (' . ++$n . ')' while $taken{$key};
+
+    $self->store_data( { $key => $stored } );
+}
+
+sub _stored_backups {
+    my ($self) = @_;
+
+    return C4::Context->dbh->selectall_arrayref(
+        q{SELECT plugin_key, plugin_value FROM plugin_data
+           WHERE plugin_class = ? AND plugin_key LIKE 'configuration\_backup\_%'
+           ORDER BY plugin_key DESC},
+        undef, $self->{class}
+    );
+}
+
+=head3 _configuration_backups
+
+Returns the kept configurations, newest first, as { saved_at, configuration }.
+
+=cut
+
+sub _configuration_backups {
+    my ($self) = @_;
+
+    return [
+        map {
+            {
+                saved_at      => $_->[0] =~ s/^configuration_backup_//r,
+                configuration => $self->_configuration_text( $_->[1] ),
+            }
+        } @{ $self->_stored_backups }
+    ];
+}
+
+=head3 _migrate_configuration_text
+
+    my $new_yaml = $plugin->_migrate_configuration_text($yaml);
+
+Points every job that has a legacy C<sftp>, C<local> or C<file_transport> block
+at a C<file_transport_id>, creating the file transports that don't exist yet.
+Only those blocks are rewritten, the rest of the text is left as typed.
+
+Returns undef if no job needs it. Dies if the text can't be rewritten safely, so
+call it inside a transaction.
+
+=cut
+
+sub _migrate_configuration_text {
+    my ( $self, $yaml ) = @_;
+
+    my $jobs = YAML::XS::Load( Encode::encode_utf8($yaml) );
+    return unless ref $jobs eq 'ARRAY';
+
+    # Only the last document is ever used, so which jobs are wanted is for a person to decide
+    my @documents = grep { defined } YAML::XS::Load( Encode::encode_utf8($yaml) );
+    die "Patrons Importer - MIGRATION ERROR: the configuration has more than one YAML document ( separated by --- ), "
+      . "and only the last one is used. Join them into one list\n"
+      if @documents > 1;
+
+    my @legacy_keys = qw(file_transport sftp local);
+    my @pending;
+    for my $i ( 0 .. $#$jobs ) {
+        my $job = $jobs->[$i];
+        next unless ref $job eq 'HASH' && !$job->{file_transport_id};
+        my @keys = grep { ref $job->{$_} eq 'HASH' } @legacy_keys;
+        push( @pending, { index => $i, job => $job, keys => \@keys } ) if @keys;
+    }
+    return unless @pending;
+
+    # The configuration textarea saves CRLF line endings, keep whatever the configuration uses
+    my $eol   = $yaml =~ /\r\n/ ? "\r\n" : "\n";
+    my @lines = map { s/\r$//r } split( /\n/, $yaml, -1 );
+    my $items = _top_level_items( \@lines, scalar @$jobs );
+
+    # Check every job before creating anything
+    foreach my $pending (@pending) {
+        my $job  = $pending->{job};
+        my $name = $job->{name} // '#' . ( $pending->{index} + 1 );
+        my $die  = sub { die "Patrons Importer - MIGRATION ERROR: job '$name' $_[0]\n" };
+
+        $die->( "has more than one of " . join( ', ', @{ $pending->{keys} } ) ) if @{ $pending->{keys} } > 1;
+        my $key = $pending->{key} = $pending->{keys}->[0];
+        my $old = $pending->{old} = $job->{$key};
+
+        foreach my $taken (qw(file_transport_id filename path)) {
+            $die->("already has a $taken as well as a $key block") if exists $job->{$taken};
         }
-        elsif ( $ft->{name} ) {
-            my $transports = Koha::File::Transports->search( { name => $ft->{name} } );
-            my $count       = $transports->count;
-            die "Patrons Importer - MIGRATION ERROR: No file transport found named '$ft->{name}'"
-              unless $count;
-            die "Patrons Importer - MIGRATION ERROR: $count file transports are named '$ft->{name}', use id instead"
-              if $count > 1;
-            $transport = $transports->next;
+        if ( $key eq 'sftp' ) {
+            foreach my $required (qw(host username)) {
+                $die->("has no sftp $required") unless defined $old->{$required} && length $old->{$required};
+            }
+        }
+
+        $pending->{block} = _find_block( \@lines, $items->[ $pending->{index} ], $name, $key );
+        $die->("has a $key block that can't be matched to the text, write it in block style")
+          unless $pending->{block} && _deep_eq( _parse_block( $pending->{block}, $name, $key ), $old );
+    }
+
+    my @sftp = grep { $_->{key} eq 'sftp' } @pending;
+    my $transport_directory_of = _sftp_transports(
+        [ map { { sftp => $_->{old}, pending => $_ } } @sftp ],
+        sub {
+            my ( $sftp_job, $transport ) = @_;
+            $sftp_job->{pending}->{transport} = $transport;
+        }
+    );
+
+    foreach my $pending (@pending) {
+        my ( $key, $old ) = @{$pending}{qw(key old)};
+        my $directory     = $old->{directory};
+        my $has_directory = defined $directory && length $directory;
+
+        if ( $key eq 'sftp' ) {
+            my $on_transport = _normalize_dir( $pending->{transport}->download_directory );
+            $pending->{path} = $directory
+              if $has_directory && !( defined $on_transport && _normalize_dir($directory) eq $on_transport );
+        }
+        elsif ( $key eq 'local' ) {
+
+            # Koha never renders template toolkit markup in a transport's directory,
+            # but it does in a job's path
+            my $has_tt = $has_directory && $directory =~ /\[%/;
+            $pending->{transport} = Koha::File::Transport->new(
+                {
+                    name               => _local_transport_name( $pending->{job}->{name} ),
+                    transport          => 'local',
+                    auth_mode          => 'noauth',
+                    download_directory => $has_tt ? undef : $directory,
+                }
+            )->store;
+            $pending->{path} = $directory if $has_tt;
         }
         else {
-            die "Patrons Importer - MIGRATION ERROR: file_transport requires an id or a name";
+            $pending->{transport} = $self->find_file_transport( $pending->{job} );
+            $pending->{path}      = $directory if $has_directory;
         }
-
-        $job->{file_transport_id} = $transport->file_transport_id;
-        $job->{filename}          = $ft->{filename};
-
-        # The transport's own download_directory is never TT-rendered, but a
-        # job's `path` override always is - so any directory override here,
-        # markup or not, is safe to carry over as `path` unconditionally.
-        $job->{path} = $ft->{directory} if defined $ft->{directory} && length $ft->{directory};
-
-        delete $job->{file_transport};
     }
-    elsif ( my $sftp = $job->{sftp} ) {
-        my $transport = Koha::File::Transport->new(
-            {
-                name               => "PatronsImporterAdvanced: " . ( $job->{name} // 'unnamed job' ),
-                transport          => 'sftp',
-                host               => $sftp->{host},
-                port               => $sftp->{port} || 22,
-                user_name          => $sftp->{username},
-                password           => $sftp->{password},
-                auth_mode          => 'password',
-                download_directory => $sftp->{directory},
+
+    # Rewrite from the last block to the first so the earlier line numbers stay valid
+    foreach my $pending ( sort { $b->{block}->{start} <=> $a->{block}->{start} } @pending ) {
+        my $block = $pending->{block};
+        my $shift = $block->{child_indent} - $block->{indent};
+        my $pad   = ' ' x $block->{indent};
+
+        my @new_lines = (
+            $pad . 'file_transport_id: ' . $pending->{transport}->file_transport_id
+              . ( $block->{trailing_comment} ? " $block->{trailing_comment}" : q{} )
+        );
+        foreach my $entry ( @{ $block->{entries} } ) {
+            my $key   = $entry->{key};
+            my @entry = map { s/^[ ]{0,$shift}//r } @{ $entry->{lines} };
+            if ( !defined $key || $key eq 'filename' ) {
+                push( @new_lines, @entry );
             }
-        )->store;
-
-        $job->{file_transport_id} = $transport->id;
-        $job->{filename}          = $sftp->{filename};
-        delete $job->{sftp};
-    }
-    elsif ( my $local = $job->{local} ) {
-
-        # Koha::File::Transport never runs Template Toolkit rendering on
-        # download_directory, but the job-level `path` override does get
-        # process_tt'd on every fetch - so a directory containing TT markup
-        # must migrate to the job's own `path` key to keep working.
-        my $directory        = $local->{directory};
-        my $directory_has_tt = defined $directory && $directory =~ /\[%/;
-
-        my $transport = Koha::File::Transport->new(
-            {
-                name               => "PatronsImporterAdvanced: " . ( $job->{name} // 'unnamed job' ),
-                transport          => 'local',
-                auth_mode          => 'noauth',
-                download_directory => $directory_has_tt ? undef : $directory,
+            elsif ( $key eq 'directory' && defined $pending->{path} ) {
+                $entry[0] =~ s/(["']?)directory\1[ ]*:/path:/;
+                push( @new_lines, @entry );
             }
-        )->store;
+            elsif ( $key !~ /^(?:host|port|username|password|directory|id|name)$/ ) {
+                push( @new_lines, map {"$pad# $_"} @entry );
+            }
+        }
+        _replace_block( \@lines, $block, @new_lines );
+    }
+    my $new_yaml = join( $eol, @lines );
 
-        $job->{file_transport_id} = $transport->id;
-        $job->{filename}          = $local->{filename};
-        $job->{path}              = $directory if $directory_has_tt;
-        delete $job->{local};
+    # Make sure the rewritten text means what it should before anybody relies on it
+    my %changed = map { $_->{index} => $_ } @pending;
+    my @expected;
+    for my $i ( 0 .. $#$jobs ) {
+        my $pending = $changed{$i};
+        unless ($pending) {
+            push( @expected, $jobs->[$i] );
+            next;
+        }
+        my %job = %{ $pending->{job} };
+        delete $job{ $pending->{key} };
+        $job{file_transport_id} = $pending->{transport}->file_transport_id;
+        $job{filename}          = $pending->{old}->{filename} if exists $pending->{old}->{filename};
+        $job{path}              = $pending->{path}            if defined $pending->{path};
+        push( @expected, \%job );
+    }
+    my $new_jobs = eval { YAML::XS::Load( Encode::encode_utf8($new_yaml) ) };
+    die "Patrons Importer - MIGRATION ERROR: the rewritten configuration doesn't match the original, migrate it by hand\n"
+      unless $new_jobs && _deep_eq( $new_jobs, \@expected );
+
+    return $new_yaml;
+}
+
+# A transport name from the job name, cut to the column width and numbered if taken
+sub _local_transport_name {
+    my ($job_name) = @_;
+
+    my $base = substr( 'PatronsImporterAdvanced: ' . ( $job_name // 'unnamed job' ), 0, 80 );
+    my $name = $base;
+    my $n    = 0;
+    while ( Koha::File::Transports->search( { name => $name } )->count ) {
+        my $suffix = '_' . ++$n;
+        $name = substr( $base, 0, 80 - length $suffix ) . $suffix;
     }
 
-    return $job;
+    return $name;
+}
+
+# Finds or creates one transport per distinct SFTP connection for the given
+# { sftp => settings } jobs, calling $assign for each job with its transport.
+# Returns the groups, in the order the connections first appear.
+sub _sftp_transports {
+    my ( $sftp_jobs, $assign ) = @_;
+
+    my ( @groups, %group_for );
+    foreach my $sftp_job (@$sftp_jobs) {
+        my $sftp = $sftp_job->{sftp};
+        my $key  = join( "\0", $sftp->{host}, $sftp->{port} || 22, $sftp->{username}, $sftp->{password} // q{} );
+        unless ( $group_for{$key} ) {
+            $group_for{$key} = { sftp => $sftp, jobs => [] };
+            push( @groups, $group_for{$key} );
+        }
+        push( @{ $group_for{$key}->{jobs} }, $sftp_job );
+    }
+
+    # A directory shared by every job of a group moves to the transport, unless it holds
+    # template toolkit markup, which Koha wouldn't render
+    foreach my $group (@groups) {
+        my @directories      = map { scalar _normalize_dir( $_->{sftp}->{directory} ) } @{ $group->{jobs} };
+        my $common_directory = $directories[0];
+        $common_directory = undef
+          if !defined $common_directory
+          || !length $common_directory
+          || index( $common_directory, '[%' ) != -1
+          || grep { !defined $_ || $_ ne $common_directory } @directories;
+
+        # A job without its own directory would inherit whatever an existing transport has
+        my $needs_no_directory = grep { !defined $_ || !length $_ } @directories;
+
+        my ( $transport, $created ) = _find_or_create_transport( $group->{sftp}, $common_directory, $needs_no_directory );
+        $group->{transport} = $transport;
+        $group->{created}   = $created;
+        $assign->( $_, $transport ) for @{ $group->{jobs} };
+    }
+
+    return \@groups;
 }
 
 =head3 _test_job_transport
@@ -366,7 +570,7 @@ matched to the parsed configuration.
 sub migrate_sftp_to_file_transports {
     my ($self) = @_;
 
-    my $yaml = Koha::Encryption->new->decrypt_hex( $self->retrieve_data('configuration') );
+    my $yaml = $self->_configuration_text;
     my $jobs = $self->get_configuration();
     die "Patrons Importer - MIGRATION ERROR: the configuration is not a list of jobs"
       unless ref $jobs eq 'ARRAY';
@@ -384,7 +588,7 @@ sub migrate_sftp_to_file_transports {
         my $job   = $jobs->[$i];
         my $name  = ref $job eq 'HASH' && defined $job->{name} ? $job->{name} : "#" . ( $i + 1 );
         my $sftp  = ref $job eq 'HASH' ? $job->{sftp} : undef;
-        my $block = _find_sftp_block( \@lines, $items->[$i], $name );
+        my $block = _find_block( \@lines, $items->[$i], $name, 'sftp' );
         my $mismatch =
           "Patrons Importer - MIGRATION ERROR: could not match the sftp block for job '$name' "
           . "to the parsed configuration, migrate it by hand";
@@ -393,7 +597,7 @@ sub migrate_sftp_to_file_transports {
             die $mismatch if $block;
             next;
         }
-        die $mismatch unless $block && _deep_eq( _parse_sftp_block( $block, $name ), $sftp );
+        die $mismatch unless $block && _deep_eq( _parse_block( $block, $name, 'sftp' ), $sftp );
 
         die "Patrons Importer - MIGRATION ERROR: job '$name' has both sftp and file_transport settings, "
           . "migrate it by hand"
@@ -408,33 +612,7 @@ sub migrate_sftp_to_file_transports {
         push( @sftp_jobs, { index => $i, name => $name, sftp => $sftp, block => $block } );
     }
 
-    # Group the jobs by connection, in the order the connections first appear
-    my ( @groups, %group_for );
-    foreach my $sftp_job (@sftp_jobs) {
-        my $sftp = $sftp_job->{sftp};
-        my $key  = join( "\0", $sftp->{host}, $sftp->{port} // 22, $sftp->{username}, $sftp->{password} );
-        unless ( $group_for{$key} ) {
-            $group_for{$key} = { sftp => $sftp, jobs => [] };
-            push( @groups, $group_for{$key} );
-        }
-        push( @{ $group_for{$key}->{jobs} }, $sftp_job );
-    }
-
-    # A directory shared by every job of a group moves to the transport, unless it holds
-    # template toolkit markup, which Koha wouldn't render
-    foreach my $group (@groups) {
-        my @directories      = map { _normalize_dir( $_->{sftp}->{directory} ) } @{ $group->{jobs} };
-        my $common_directory = $directories[0];
-        $common_directory = undef
-          if !defined $common_directory
-          || !length $common_directory
-          || index( $common_directory, '[%' ) != -1
-          || grep { !defined $_ || $_ ne $common_directory } @directories;
-
-        my ( $transport, $created ) = _find_or_create_transport( $group->{sftp}, $common_directory );
-        $group->{transport} = $transport;
-        $group->{created}   = $created;
-    }
+    my @groups = @{ _sftp_transports( \@sftp_jobs, sub { } ) };
 
     # Rewrite the blocks, from the last one to the first so the earlier line numbers stay valid
     my ( @report, %expected );
@@ -478,7 +656,7 @@ sub migrate_sftp_to_file_transports {
             next if $key eq 'directory' && $sftp_job->{directory_dropped};
             push( @new_lines, @{ $entry->{lines} } );
         }
-        splice( @lines, $block->{start}, $block->{end} - $block->{start} + 1, @new_lines );
+        _replace_block( \@lines, $block, @new_lines );
     }
     my $new_yaml = join( $eol, @lines );
 
@@ -530,19 +708,26 @@ sub _top_level_items {
     return \@items;
 }
 
-# Returns a job's sftp block split into entries ( a key line plus its continuation lines ),
-# so a whole value can be dropped or kept even when it spans several lines
-sub _find_sftp_block {
-    my ( $lines, $item, $name ) = @_;
+# Returns a job's block for the given key split into entries ( a key line plus its
+# continuation lines ), so a whole value can be dropped or kept even when it spans several lines
+sub _find_block {
+    my ( $lines, $item, $name, $key ) = @_;
 
     my $key_indent = $item->{key_indent};
-    my @matches    = grep { $lines->[$_] =~ /^[ ]{$key_indent}sftp:[ ]*(?:#.*)?$/ } $item->{first} .. $item->{last};
+
+    # The job's first key shares its line with the list dash
+    my $line_at = sub {
+        my ($i) = @_;
+        return $i == $item->{first} ? $lines->[$i] =~ s/^([ ]*)-/$1 /r : $lines->[$i];
+    };
+    my @matches = grep { $line_at->($_) =~ /^[ ]{$key_indent}$key:[ ]*(?:#.*)?$/ } $item->{first} .. $item->{last};
     return unless @matches;
-    die "Patrons Importer - MIGRATION ERROR: job '$name' has more than one sftp block, migrate it by hand"
+    die "Patrons Importer - MIGRATION ERROR: job '$name' has more than one $key block, migrate it by hand\n"
       if @matches > 1;
 
     my $start = $matches[0];
-    my ($trailing_comment) = $lines->[$start] =~ /sftp:[ ]*(#.*)$/;
+    my ($trailing_comment) = $lines->[$start] =~ /$key:[ ]*(#.*)$/;
+    my ($dash) = $start == $item->{first} ? $lines->[$start] =~ /^([ ]*-[ ]*)/ : ();
 
     # The block runs until the next non-blank line that isn't indented deeper than the key
     my $end = $start;
@@ -554,8 +739,8 @@ sub _find_sftp_block {
     return unless $end > $start;
 
     my ($child_indent) = map { /^([ ]*)\S/ ? length $1 : () } @{$lines}[ $start + 1 .. $end ];
-    my $mismatch = "Patrons Importer - MIGRATION ERROR: could not match the sftp block for job '$name' "
-      . "to the parsed configuration, migrate it by hand";
+    my $mismatch = "Patrons Importer - MIGRATION ERROR: could not match the $key block for job '$name' "
+      . "to the parsed configuration, migrate it by hand\n";
 
     my @entries;
     for my $i ( $start + 1 .. $end ) {
@@ -566,9 +751,9 @@ sub _find_sftp_block {
             }
             else {
                 my ( $double, $single, $bare ) = $line =~ /^[ ]*(?:"([^"]*)"|'([^']*)'|([^\s#'"][^:]*?))[ ]*:(?:[ ]|$)/;
-                my $key = $double // $single // $bare;
-                die $mismatch unless defined $key;
-                push( @entries, { key => $key, lines => [$line] } );
+                my $entry_key = $double // $single // $bare;
+                die $mismatch unless defined $entry_key;
+                push( @entries, { key => $entry_key, lines => [$line] } );
             }
         }
         else {
@@ -583,23 +768,35 @@ sub _find_sftp_block {
         indent           => $key_indent,
         child_indent     => $child_indent,
         trailing_comment => $trailing_comment,
+        dash             => $dash,
         entries          => \@entries,
     };
 }
 
-# Parses an sftp block on its own, so it can be compared to the job's parsed settings
-sub _parse_sftp_block {
-    my ( $block, $name ) = @_;
+# Puts new lines where a block was, giving back the list dash if the block's first line had it
+sub _replace_block {
+    my ( $lines, $block, @new_lines ) = @_;
 
-    my @lines = ( 'sftp:', map { @{ $_->{lines} } } @{ $block->{entries} } );
+    if ( defined $block->{dash} ) {
+        my ($first) = grep { $new_lines[$_] !~ /^[ ]*#/ } 0 .. $#new_lines;
+        $new_lines[$first] =~ s/^[ ]{$block->{indent}}/$block->{dash}/;
+    }
+    splice( @$lines, $block->{start}, $block->{end} - $block->{start} + 1, @new_lines );
+}
+
+# Parses a block on its own, so it can be compared to the job's parsed settings
+sub _parse_block {
+    my ( $block, $name, $key ) = @_;
+
+    my @lines = ( "$key:", map {@{ $_->{lines} }} @{ $block->{entries} } );
     my $text  = join( "\n", map { my $l = $_; $l =~ s/^[ ]{$block->{indent}}//; $l } @lines );
 
     my $data = try { YAML::XS::Load( Encode::encode_utf8($text) ) } catch { undef };
-    die "Patrons Importer - MIGRATION ERROR: could not match the sftp block for job '$name' "
-      . "to the parsed configuration, migrate it by hand"
-      unless ref $data eq 'HASH' && ref $data->{sftp} eq 'HASH';
+    die "Patrons Importer - MIGRATION ERROR: could not match the $key block for job '$name' "
+      . "to the parsed configuration, migrate it by hand\n"
+      unless ref $data eq 'HASH' && ref $data->{$key} eq 'HASH';
 
-    return $data->{sftp};
+    return $data->{$key};
 }
 
 sub _deep_eq {
@@ -633,7 +830,7 @@ sub _normalize_dir {
 sub _transport_name {
     my ($sftp) = @_;
 
-    my $port = $sftp->{port} // 22;
+    my $port = $sftp->{port} || 22;
     my $base = substr( "$sftp->{username}\@$sftp->{host}" . ( $port == 22 ? q{} : ":$port" ), 0, 75 );
     my $name = $base;
     my $n    = 1;
@@ -645,9 +842,9 @@ sub _transport_name {
 # Reuses an existing transport for the same connection, so running the migration again
 # doesn't create duplicates. Never changes a transport it didn't create.
 sub _find_or_create_transport {
-    my ( $sftp, $common_directory ) = @_;
+    my ( $sftp, $common_directory, $needs_no_directory ) = @_;
 
-    my $port       = $sftp->{port} // 22;
+    my $port       = $sftp->{port} || 22;
     my $transports = Koha::File::Transports->search(
         {
             transport => 'sftp',
@@ -660,7 +857,14 @@ sub _find_or_create_transport {
     );
     while ( my $transport = $transports->next ) {
         my $password = try { $transport->plain_text_password } catch { undef };
-        return ( $transport, 0 ) if defined $password && $password eq $sftp->{password};
+        next unless defined $password && $password eq ( $sftp->{password} // q{} );
+        my $directory = _normalize_dir( $transport->download_directory );
+        next
+          if $needs_no_directory
+          && defined $directory
+          && length $directory
+          && $directory ne ( $common_directory // q{} );
+        return ( $transport, 0 );
     }
 
     my $transport = Koha::File::Transport->new(
@@ -686,8 +890,7 @@ sub _find_or_create_transport {
 sub get_configuration {
     my ($self) = @_;
 
-    my $configuration = Koha::Encryption->new->decrypt_hex(
-        $self->retrieve_data('configuration') );
+    my $configuration = $self->_configuration_text;
 
     my $data = eval { YAML::XS::Load( Encode::encode_utf8($configuration) ); };
     if ($@) {
@@ -1114,7 +1317,7 @@ sub cronjob_nightly {
     my $transformers = $self->get_transformers();
 
     # Problems the configuration page would have refused, or that were saved anyway
-    my $yaml   = Koha::Encryption->new->decrypt_hex( $self->retrieve_data('configuration') );
+    my $yaml   = $self->_configuration_text;
     my $result = $self->validate_configuration( $yaml, { transformers => $transformers } );
     foreach my $error ( @{ $result->{errors} } ) {
         my @where = ( ( defined $error->{line} ? "line $error->{line}" : () ), ( $error->{location} // () ) );
@@ -1207,7 +1410,8 @@ sub cronjob_nightly {
                 $filepath = $new_tmp_filename;
             }
 
-            my $content_hash = $self->_content_hash($filepath);
+            # The job's settings are part of what was imported, so a changed job runs again
+            my $content_hash = $self->_run_hash( $self->_content_hash($filepath), $job );
             unless ( $self->_job_should_run( $job->{name}, $content_hash ) ) {
                 say "No changes since last run for job $job->{name}, skipping" if $debug || $verbose;
                 next;
@@ -1380,10 +1584,17 @@ sub cronjob_nightly {
                 say q{};
             }
 
-            $self->_record_job_run(
-                $job->{name}, $content_hash,
-                { imported => $imported, overwritten => $overwritten, already_in_db => $alreadyindb, invalid => $invalid }
-            );
+            # A dry run imports nothing, and invalid rows have to be tried again once
+            # whatever was wrong is fixed
+            if ( $invalid && !$params->{dry_run} ) {
+                $self->_forget_job_run( $job->{name} );
+            }
+            elsif ( !$params->{dry_run} ) {
+                $self->_record_job_run(
+                    $job->{name}, $content_hash,
+                    { imported => $imported, overwritten => $overwritten, already_in_db => $alreadyindb, invalid => $invalid }
+                );
+            }
 
             if ( my $email_conf = $job->{email_results} ) {
 
@@ -1468,42 +1679,42 @@ plugin is installed over an existing older version of a plugin
 sub upgrade {
     my ( $self, $args ) = @_;
 
-    my $stored = $self->retrieve_data('configuration');
-    return 1 unless $stored;
+    return 1 unless $self->retrieve_data('configuration');
 
-    my $jobs = eval { $self->get_configuration() };
-    if ($@) {
-        warn "PatronsImporterAdvanced: unable to read stored configuration during upgrade, "
-          . "skipping transport migration: $@";
-        return 1;
-    }
-    return 1 unless $jobs && ref $jobs eq 'ARRAY';
+    # Whatever happens next, the configuration as it was stays available on the configure page
+    $self->_backup_configuration;
 
-    my $before_yaml = _redacted_yaml($jobs);
+    my $error;
+    try {
+        # All or nothing, so a failure leaves neither orphan transports nor a half
+        # rewritten configuration
+        Koha::Database->new->schema->storage->txn_do(
+            sub {
+                my $yaml     = $self->_configuration_text;
+                my $new_yaml = $self->_migrate_configuration_text($yaml);
+                return unless defined $new_yaml;
 
-    my $changed = 0;
-
-    # Migrate every job's transport in a single transaction so a failure
-    # partway through leaves neither orphan transport rows nor a config
-    # that no longer matches the rows that were created.
-    Koha::Database->new->schema->storage->txn_do(
-        sub {
-            foreach my $job (@$jobs) {
-                next unless ref $job eq 'HASH';
-                next unless $job->{sftp} || $job->{local} || $job->{file_transport};
-                $self->_migrate_job_transport($job);
-                $changed = 1;
+                $self->store_data(
+                    { configuration => Koha::Encryption->new->encrypt_hex( Encode::encode_utf8($new_yaml) ) } );
+                logaction(
+                    "PatronsImporterAdvanced", "MigrateTransports", "",
+                    _redacted_yaml( $self->get_configuration ),
+                    "", _redacted_yaml( YAML::XS::Load( Encode::encode_utf8($yaml) ) )
+                );
             }
-        }
-    );
-
-    if ($changed) {
-        my $encrypted = Koha::Encryption->new->encrypt_hex( YAML::XS::Dump($jobs) );
-        $self->store_data( { configuration => $encrypted } );
-        logaction( "PatronsImporterAdvanced", "MigrateTransports", "", _redacted_yaml($jobs), "", $before_yaml );
+        );
     }
+    catch {
+        # Drop what Perl and DBIx::Class add around the message
+        $error = "$_" =~ s/^\{UNKNOWN\}: //r =~ s/\s+at \S+ line \d+\.?//gr =~ s/\s+$//r;
+    };
 
-    return 1;
+    # Dying here would make every page of the plugin fail, including the one needed to fix
+    # the configuration. Returning false makes Koha try again the next time.
+    $self->store_data( { migration_problem => $error } );
+    warn "PatronsImporterAdvanced: the stored configuration could not be upgraded: $error" if defined $error;
+
+    return defined $error ? 0 : 1;
 }
 
 =head3 uninstall
@@ -1563,6 +1774,33 @@ sub _content_hash {
     close $fh;
 
     return sha256_hex($content);
+}
+
+=head3 _run_hash
+
+Combines the input file's hash with the job's settings.
+
+=cut
+
+sub _run_hash {
+    my ( $self, $content_hash, $job ) = @_;
+
+    return sha256_hex( $content_hash . JSON->new->canonical->utf8->allow_nonref->allow_blessed->encode($job) );
+}
+
+=head3 _forget_job_run
+
+Removes a job's history, so its next run imports whatever it finds.
+
+=cut
+
+sub _forget_job_run {
+    my ( $self, $job_name ) = @_;
+
+    my $log = $self->_import_log;
+    delete $log->{$job_name};
+
+    $self->store_data( { import_log => encode_json($log) } );
 }
 
 =head3 _import_log

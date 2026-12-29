@@ -80,13 +80,23 @@ It can support unlimited files with different configurations and allows for rena
 
 Versions prior to this one stored SFTP/local credentials directly in each job's
 YAML (`sftp:`/`local:` blocks), or referenced a file transport via a `file_transport:
-{id: ..., name: ...}` block. On upgrade, the plugin automatically creates an
-equivalent entry under Koha's Administration > File transports for every `sftp:`/
-`local:` job (and normalizes an existing `file_transport:` block onto the same
-`file_transport_id` key), rewrites the job to reference it via `file_transport_id`,
-and removes the old block - no manual action is required. The new transport is named
-`PatronsImporterAdvanced: <job name>` so it's easy to find afterwards if you want
-to consolidate several jobs onto one shared transport.
+{id: ..., name: ...}` block. On upgrade, the plugin points each such job at a file
+transport under Koha's Administration > File transports, creating it if need be.
+Only those blocks are rewritten: comments, commented out jobs and the order of
+everything else are left as they were.
+
+* SFTP jobs that use the same host, port, username and password share one transport,
+  named `username@host`.
+* Each `local` job gets its own transport, named `PatronsImporterAdvanced: <job name>`,
+  shortened to fit and numbered (`_1`, `_2`, ...) if the name is taken.
+* A directory containing template toolkit markup stays in the job, as `path`, because
+  Koha doesn't render the directory stored on a transport.
+
+A copy of the configuration as it was is kept first, and can be read at the bottom of
+the plugin's configuration page. If the configuration can't be rewritten safely (for
+example it has more than one `---` document, or a flow style `sftp: { ... }` block) it
+is left unchanged, the configuration page says why, and the upgrade is tried again the
+next time. Jobs that have no `file_transport_id` are skipped until then.
 
 Caveats carried over from the `file_transport:` block this replaces:
 * Key file authentication requires Koha 26.05 or later.
@@ -149,9 +159,11 @@ more often, e.g. every 4 hours:
 0 6,10,14,18 * * * plugins_nightly.pl -c -m name="Advanced Patrons Importer"
 ```
 
-Running more often than the source file actually changes is safe and cheap: each job
-records a content hash of its last-imported file, and a run whose downloaded file is
-byte-for-byte identical to last time is skipped rather than re-imported. `run_on_dow`
+Running more often than the source file actually changes is safe and cheap: a run is
+skipped when both the downloaded file and the job's settings are the same as at its last
+successful import. Dry runs don't count, and neither does a run with invalid rows, so
+that the file is imported again once the cause is fixed. A file with a row that can never
+import is therefore re-imported, and its results emailed, on every run. `run_on_dow`
 still applies on top of this for day-of-week gating.
 
 ## Raw config ( copy and paste as a starter template )

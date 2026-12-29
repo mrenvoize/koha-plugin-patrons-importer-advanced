@@ -83,6 +83,14 @@
           <h3 class="panel-title">Settings</h3>
         </div>
 
+        [% IF migration_problem %]
+            <div class="alert alert-warning" role="alert">
+                <h4>The configuration could not be upgraded to file transports</h4>
+                <p>It has not been changed. Jobs without a file_transport_id are skipped until this is fixed.</p>
+                <pre>[% migration_problem | html %]</pre>
+            </div>
+        [% END %]
+
         [% IF validation_errors %]
             <div class="alert alert-warning" role="alert">
                 <h4>The configuration was not saved</h4>
@@ -121,5 +129,22 @@
           [% END %]
         </form>
     </div>
+
+    [% IF backups.size %]
+    <div class="panel panel-default">
+        <div class="panel-heading">
+          <h3 class="panel-title">Configuration before upgrades</h3>
+        </div>
+        <div class="panel-body">
+            <p>A copy is kept each time the plugin is upgraded. To go back to one, paste it into the box above and save.</p>
+            [% FOREACH b IN backups %]
+                <details>
+                    <summary>Saved [% b.saved_at | html %]</summary>
+                    <textarea style="font-family:monospace;" class="form-control" rows="20" readonly="readonly">[% b.configuration | html %]</textarea>
+                </details>
+            [% END %]
+        </div>
+    </div>
+    [% END %]
 
 [% INCLUDE 'intranet-bottom.inc' %]

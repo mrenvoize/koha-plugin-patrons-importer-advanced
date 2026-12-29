@@ -114,8 +114,8 @@ subtest 'upgrade is idempotent and leaves already-migrated jobs untouched' => su
 
     is( $jobs->[0]->{file_transport_id}, $first_id, 'file_transport_id unchanged on second upgrade() call' );
     is(
-        Koha::File::Transports->search( { name => 'PatronsImporterAdvanced: Nightly SFTP job' } )->count,
-        1, 'only one transport row exists for this job'
+        Koha::File::Transports->search( { name => 'admin@sftp.library.org' } )->count,
+        1, 'only one transport row exists for this connection'
     );
     ok( !exists $jobs->[0]->{sftp}, 'no sftp block resurrected' );
 
@@ -129,10 +129,8 @@ subtest 'a mid-migration failure rolls back all transports and leaves the config
 
     my $plugin = Koha::Plugin::Com::ByWaterSolutions::PatronsImporterAdvanced->new( { enable_plugins => 1 } );
 
-    # file_transports.name is varchar(80); the "PatronsImporterAdvanced: "
-    # prefix is 25 characters, so a 60-character job name overflows it and
-    # the second job's transport row fails to store under strict SQL mode.
-    my $long_name = 'X' x 60;
+    # file_transports.host is varchar(80), so the second job's transport
+    # fails to store under strict SQL mode, after the first one's succeeded.
     _store_configuration(
         $plugin,
         [
@@ -145,9 +143,9 @@ subtest 'a mid-migration failure rolls back all transports and leaves the config
                 parameters => { matchpoint => 'cardnumber' },
             },
             {
-                name => $long_name,
+                name => 'Bad job',
                 sftp => {
-                    host => 'sftp.library.org', username => 'admin', password => 'secret',
+                    host => 'h' x 90, username => 'admin', password => 'secret',
                     directory => '/incoming', filename => 'other.csv',
                 },
                 parameters => { matchpoint => 'cardnumber' },
@@ -159,8 +157,7 @@ subtest 'a mid-migration failure rolls back all transports and leaves the config
     # unrelated pre-existing transport rows.
     my $count_before = Koha::File::Transports->search( {} )->count;
 
-    my $lived = eval { $plugin->upgrade(); 1 };
-    ok( !$lived, 'upgrade dies when one job cannot be migrated' );
+    ok( !$plugin->upgrade(), 'upgrade reports failure when one job cannot be migrated' );
 
     is(
         Koha::File::Transports->search( {} )->count,
