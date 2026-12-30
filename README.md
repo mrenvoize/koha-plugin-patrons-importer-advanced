@@ -135,9 +135,12 @@ Each run lists the configured directory and processes every entry found:
 
 Images are resized to a maximum of 200x300 pixels (preserving aspect
 ratio) and converted to PNG, matching Koha's own manual patron photo
-upload tool. A job whose source file for a given filename hasn't changed
-since its last successful run is skipped, just like CSV jobs - so a photo
-job is just as safe to schedule more than once a day as a record job.
+upload tool. A file is skipped when both it and the job's settings are the
+same as at its last successful import, just like CSV jobs - so a photo job
+is just as safe to schedule more than once a day as a record job. Dry runs
+don't count, and neither does a file with any error (a zip with one
+unmatched photo, say): it is processed again on every run until it imports
+completely, which overwrites the photos that did succeed.
 
 If a job in the list omits the `type` key entirely, it is treated as
 `type: record` for full backward compatibility with every job configured

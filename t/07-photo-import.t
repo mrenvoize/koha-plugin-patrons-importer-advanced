@@ -2,7 +2,7 @@
 
 use Modern::Perl;
 
-use Test::More tests => 9;
+use Test::More tests => 11;
 use Test::MockModule;
 
 use Koha::Database;
@@ -430,6 +430,76 @@ subtest '_run_photo_job: a dry_run does not poison dedup history for a later rea
     $schema->storage->txn_rollback;
 };
 
+subtest '_run_photo_job: a zip that only partly imported is tried again' => sub {
+    plan tests => 2;
+
+    $schema->storage->txn_begin;
+
+    $builder->build_object( { class => 'Koha::Patrons', value => { cardnumber => 'PARTCARD1' } } );
+
+    my $remote_dir = tempdir( CLEANUP => 1 );
+    my $png        = GD::Image->new( 10, 10, 1 )->png;
+    my $zip        = Archive::Zip->new;
+    $zip->addString( $png, 'PARTCARD1.png' );
+    $zip->addString( $png, 'PARTCARD2.png' );
+    $zip->writeToFileNamed("$remote_dir/photos.zip") == Archive::Zip::AZ_OK or die 'Unable to write test zip';
+
+    my $plugin = Koha::Plugin::Com::ByWaterSolutions::PatronsImporterAdvanced->new( { enable_plugins => 1 } );
+    $plugin->store_data( { import_log => undef } );
+    my $job = {
+        name              => 'Partial zip job',
+        type              => 'photo',
+        file_transport_id => _local_photo_transport($remote_dir)->id,
+        matchpoint        => 'cardnumber',
+    };
+
+    $plugin->_run_photo_job($job);
+    my $late = $builder->build_object( { class => 'Koha::Patrons', value => { cardnumber => 'PARTCARD2' } } );
+    $plugin->_run_photo_job($job);
+    ok( Koha::Patron::Images->find( $late->borrowernumber ), 'the photo that failed is imported once its patron exists' );
+
+    my $output = q{};
+    {
+        local *STDOUT;
+        open STDOUT, '>', \$output or die $!;
+        $plugin->_run_photo_job( { %$job, verbose => 1 } );
+        $output = q{};
+        $plugin->_run_photo_job( { %$job, verbose => 1 } );
+    }
+    like( $output, qr/Skipped:  1/, 'and once everything has imported it is remembered' );
+
+    $schema->storage->txn_rollback;
+};
+
+subtest '_run_photo_job: changed job settings import an unchanged file again' => sub {
+    plan tests => 1;
+
+    $schema->storage->txn_begin;
+
+    $builder->build_object( { class => 'Koha::Patrons', value => { cardnumber => 'SHARED1' } } );
+    my $by_userid = $builder->build_object( { class => 'Koha::Patrons', value => { userid => 'SHARED1' } } );
+
+    my $remote_dir = tempdir( CLEANUP => 1 );
+    open my $fh, '>:raw', "$remote_dir/SHARED1.png" or die $!;
+    print $fh GD::Image->new( 10, 10, 1 )->png;
+    close $fh;
+
+    my $plugin = Koha::Plugin::Com::ByWaterSolutions::PatronsImporterAdvanced->new( { enable_plugins => 1 } );
+    $plugin->store_data( { import_log => undef } );
+    my $job = {
+        name              => 'Changed settings job',
+        type              => 'photo',
+        file_transport_id => _local_photo_transport($remote_dir)->id,
+        matchpoint        => 'cardnumber',
+    };
+
+    $plugin->_run_photo_job($job);
+    $plugin->_run_photo_job( { %$job, matchpoint => 'userid' } );
+    ok( Koha::Patron::Images->find( $by_userid->borrowernumber ), 'imported again using the new matchpoint' );
+
+    $schema->storage->txn_rollback;
+};
+
 subtest '_run_photo_job: a fully failed file is retried on the next run, not permanently skipped' => sub {
     plan tests => 3;
 
@@ -492,4 +562,18 @@ sub _build_photo_zip {
     close $fh;
     $zip->writeToFileNamed($path) == Archive::Zip::AZ_OK or die 'Unable to write test zip';
     return $path;
+}
+
+sub _local_photo_transport {
+    my ($directory) = @_;
+
+    return $builder->build_object(
+        {
+            class => 'Koha::File::Transports',
+            value => {
+                transport => 'local', auth_mode => 'noauth', download_directory => "$directory/", upload_directory => '',
+                host => '', port => 22, user_name => undef, password => undef, key_file => undef, passive => 1,
+            },
+        }
+    );
 }

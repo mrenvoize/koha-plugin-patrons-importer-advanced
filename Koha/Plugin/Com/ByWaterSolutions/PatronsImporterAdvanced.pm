@@ -2181,7 +2181,7 @@ sub _run_photo_job {
             next;
         }
 
-        my $content_hash = $self->_content_hash($local_path);
+        my $content_hash = $self->_run_hash( $self->_content_hash($local_path), $job );
         unless ( $self->_job_should_run( $job->{name}, $content_hash, $filename ) ) {
             say "No changes since last run for $job->{name}:$filename, skipping" if $debug || $verbose;
             $summary->{skipped}++;
@@ -2228,14 +2228,12 @@ sub _run_photo_job {
         my $imported_count = scalar @{ $result->{imported} };
         my $error_count    = scalar @{ $result->{errors} };
 
-        # Don't record history for a dry run (there's nothing real to skip
-        # next time), and don't record it for a file that fully failed
-        # (zero imports, at least one error) - a file that never actually
-        # imported anything should be retried next run, not permanently
-        # dedup-skipped until its bytes happen to change. A partial
-        # success (at least one import, even alongside some errors) still
-        # records normally.
-        unless ( $dry_run || ( $imported_count == 0 && $error_count > 0 ) ) {
+        # A dry run imports nothing, and a file with any error has to be tried
+        # again once whatever was wrong is fixed
+        if ( $error_count && !$dry_run ) {
+            $self->_forget_job_run( $job->{name}, $filename );
+        }
+        elsif ( !$dry_run ) {
             $self->_record_job_run(
                 $job->{name}, $content_hash,
                 { imported => $imported_count, errors => $error_count },
@@ -2390,15 +2388,16 @@ sub _run_hash {
 
 =head3 _forget_job_run
 
-Removes a job's history, so its next run imports whatever it finds.
+Removes a job's history (optionally, for one file within it), so its next run imports whatever it finds.
 
 =cut
 
 sub _forget_job_run {
-    my ( $self, $job_name ) = @_;
+    my ( $self, $job_name, $filename ) = @_;
 
+    my $key = defined $filename ? "$job_name:$filename" : $job_name;
     my $log = $self->_import_log;
-    delete $log->{$job_name};
+    delete $log->{$key};
 
     $self->store_data( { import_log => encode_json($log) } );
 }
