@@ -156,7 +156,7 @@ actually limited to once a day - you can add several crontab lines to check a so
 more often, e.g. every 4 hours:
 
 ```
-0 6,10,14,18 * * * plugins_nightly.pl -c -m name="Advanced Patrons Importer"
+0 6,10,14,18 * * * plugins_nightly.pl -m name="Advanced Patrons Importer"
 ```
 
 Running more often than the source file actually changes is safe and cheap: a run is
